@@ -1,0 +1,1063 @@
+clc; clear; close all;
+P = defaultParams();
+% user input
+[userInput, positionInput] = getUserInput();
+[userCenterX, centerZ, positionName] = decodePosition(positionInput, P);
+fprintf('Position: %s (X=%.2f m, Z=%.2f m)\n\n', positionName,
+userCenterX, centerZ);
+[wall, ledge, figMain] = buildEnvironment(P);
+%building robots
+robot1 = robotbuilding(P.robot.L, P.robot.jointLimits, P.robot1.base,
+'Robot1');
+robot2 = robotbuilding(P.robot.L, P.robot.jointLimits, P.robot2.base,
+'Robot2');
+% displaying robots
+figure(figMain); hold on;
+customHome = robotHomeConfiguration();
+show(robot1, customHome, 'Visuals','on', 'Collisions','off');
+show(robot2, customHome, 'Visuals','on', 'Collisions','off');
+% splitting work between the robots
+[letters1, letters2, letterPositions] = splitLettersByPosition(userInput,
+userCenterX, centerZ, P);
+% waypoint planning
+if ~isempty(letters1)
+[waypoints1, segments1, paintY] = planLettersForRobot(userInput,
+letters1, letterPositions, centerZ, P);
+else
+waypoints1 = []; segments1 = []; paintY = P.wall.y - P.paint.offset;
+end
+if ~isempty(letters2)
+[waypoints2, segments2, paintY] = planLettersForRobot(userInput,
+letters2, letterPositions, centerZ, P);
+else
+waypoints2 = []; segments2 = [];
+end
+% IK
+configs1 = []; configs2 = [];
+if ~isempty(waypoints1)
+[gik1, posC1, oriC1, jntC1, T_orient] = buildConstraints(robot1, P);
+[configs1, ikStats1] = solveConstrainedIK(gik1, posC1, oriC1, jntC1,
+waypoints1, robot1);
+end
+if ~isempty(waypoints2)
+[gik2, posC2, oriC2, jntC2, T_orient] = buildConstraints(robot2, P);
+[configs2, ikStats2] = solveConstrainedIK(gik2, posC2, oriC2, jntC2,
+waypoints2, robot2);
+end
+18
+%collision checking
+obstacles = {wall, ledge};
+col = RobotCollision(robot1, configs1, robot2, configs2, obstacles, P);
+%painting
+if ~isempty(configs1) || ~isempty(configs2)
+RobotPainting(figMain, robot1, configs1, waypoints1, segments1,
+letters1,robot2, configs2, waypoints2, segments2, letters2, wall, ledge,
+paintY, userInput, P);
+end
+%back to default position
+returnConfigs1 = []; returnConfigs2 = [];
+if ~isempty(configs1)
+returnConfigs1 = planSafeReturn(robot1, configs1(:,end), customHome,
+obstacles, T_orient, P);
+end
+if ~isempty(configs2)
+returnConfigs2 = planSafeReturn(robot2, configs2(:,end), customHome,
+obstacles, T_orient, P);
+end
+%summary when completed
+fprintf('Painted: "%s"\n', userInput);
+fprintf('Robot 1: %d letters, %d waypoints\n', length(letters1),
+size(waypoints1,1));
+fprintf('Robot 2: %d letters, %d waypoints\n', length(letters2),
+size(waypoints2,1));
+%% Initializes all system parameters including robot dimensions, workspace
+geometry, IK constraints, and dual-robot configuration
+function P = defaultParams()
+P.robot1.base = [0.75, 0.0, 0.0];
+P.robot2.base = [2.25, 0.0, 0.0];
+P.dualRobot.splitX = 1.5;
+P.dualRobot.minSeparation = 0.25;
+%2all configuration
+P.wall.width = 3.0;
+P.wall.height = 1.0;
+P.wall.thickness = 0.05;
+P.wall.y = 1.0;
+%ledge obstacle
+P.ledge.width = 3.0;
+P.ledge.depth = 0.5;
+P.ledge.height = 0.15;
+%paint settings
+P.paint.offset = 0.05;
+P.paint.lift = 0.15;
+%letter layout
+P.letters.size = 0.20;
+P.letters.spacing = 0.25;
+P.letters.minMargin = 0.4;
+19
+%robot dimensions (L1-L6 lengths)
+P.robot.L = [0.40 0.50 0.45 0.25 0.18 0.12];
+%joint limits
+P.robot.jointLimits = [
+deg2rad([-180, 180]);
+deg2rad([-95, 95 ]);
+deg2rad([-160, 160]);
+deg2rad([-180, 180]);
+deg2rad([-125, 125]);
+deg2rad([-360, 360])
+];
+%IK constraints
+P.ik.posTol = 0.001;
+P.ik.oriTol = deg2rad(5);
+P.ik.maxIter = 1500;
+P.anim.step = 3;
+P.anim.pause = 0.02;
+%safe return planning
+P.return.retreatDist = 0.40;
+P.return.nRetreat = 25;
+P.return.nHomeSteps = 50;
+end
+%% Creates collision objects for wall and ledge obstacles and initializes
+3D visualization environment
+function [wall, ledge, fig] = buildEnvironment(P)
+%collision objects
+wall = collisionBox(P.wall.width, P.wall.thickness, P.wall.height);
+wallX = P.wall.width / 2;
+wallY = P.wall.y + P.wall.thickness/2;
+wallZ = P.wall.height / 2;
+wall.Pose = trvec2tform([wallX, wallY, wallZ]);
+ledge = collisionBox(P.ledge.width, P.ledge.depth, P.ledge.height);
+ledgeX = P.wall.width / 2;
+ledgeY = P.wall.y - P.ledge.depth/2;
+ledgeZ = P.ledge.height / 2;
+ledge.Pose = trvec2tform([ledgeX, ledgeY, ledgeZ]);
+%plot
+700]);
+show(wall); hold on;
+show(ledge);
+fig = figure('Name','Robotic Painting System', 'Position',[100 100 900
+%painting surface outline
+corners = [
+0, P.wall.y, 0;
+P.wall.width, P.wall.y, 0;
+P.wall.width, P.wall.y, P.wall.height;
+0, P.wall.y, P.wall.height;
+0, P.wall.y, 0
+];
+plot3(corners(:,1), corners(:,2), corners(:,3), 'b-
+'
+, 'LineWidth',3);
+20
+text(P.wall.width/2, P.wall.y, P.wall.height+0.1, 'Painting
+Surface','FontSize',12, 'FontWeight','bold', 'Color','b',
+'HorizontalAlignment','center');
+formatAxes(P);
+end
+%% Configures 3D plot axes with labels, grid, lighting, and camera view
+for robot workspace visualization
+function formatAxes(P)
+xlabel('X (m)', 'FontSize',12, 'FontWeight','bold');
+ylabel('Y (m)', 'FontSize',12, 'FontWeight','bold');
+zlabel('Z (m)', 'FontSize',12, 'FontWeight','bold');
+title('Robotic Painting System', 'FontSize',14, 'FontWeight','bold');
+grid on; axis equal;
+xlim([-0.5, 3.5]); ylim([-0.5, 1.5]); zlim([0, 1.5]);
+view(45,30);
+lighting gouraud;
+light('Position',[3 3 3]);
+camlight('headlight');
+end
+%% Constructs a 6-DOF serial manipulator using rigidBodyTree with
+specified link lengths, joint limits, and base position
+function robot = robotbuilding(L, jointLimits, basePos, robotName)
+if nargin < 4
+robotName = 'Robot';
+end
+robot = rigidBodyTree('DataFormat','column');
+% Link 1
+body1 = rigidBody([robotName '_link1']);
+jnt1 = rigidBodyJoint([robotName '_jnt1'],'revolute');
+jnt1.JointAxis = [0 0 1];
+jnt1.PositionLimits = jointLimits(1,:);
+setFixedTransform(jnt1, trvec2tform([basePos(1) basePos(2)
+basePos(3)+L(1)]));
+body1.Joint = jnt1;
+addVisual(body1, 'cylinder', [0.10, L(1)], trvec2tform([0 0 -
+L(1)/2]));
+addBody(robot, body1, 'base');
+% Link 2
+body2 = rigidBody([robotName '_link2']);
+jnt2 = rigidBodyJoint([robotName '_jnt2'],'revolute');
+jnt2.JointAxis = [0 1 0];
+jnt2.PositionLimits = jointLimits(2,:);
+setFixedTransform(jnt2, trvec2tform([0 0 0]));
+body2.Joint = jnt2;
+addVisual(body2, 'sphere', 0.11, trvec2tform([0 0 0]));
+addVisual(body2, 'cylinder', [0.08, L(2)], trvec2tform([L(2)/2 0 0]) *
+axang2tform([0 1 0 pi/2]));
+addBody(robot, body2, [robotName '_link1']);
+% Link 3
+body3 = rigidBody([robotName '_link3']);
+jnt3 = rigidBodyJoint([robotName '_jnt3'],'revolute');
+jnt3.JointAxis = [0 1 0];
+jnt3.PositionLimits = jointLimits(3,:);
+21
+setFixedTransform(jnt3, trvec2tform([L(2) 0 0]));
+body3.Joint = jnt3;
+addVisual(body3, 'sphere', 0.09, trvec2tform([0 0 0]));
+addVisual(body3, 'cylinder', [0.07, L(3)], trvec2tform([L(3)/2 0 0]) *
+axang2tform([0 1 0 pi/2]));
+addBody(robot, body3, [robotName '_link2']);
+% Link 4
+body4 = rigidBody([robotName '_link4']);
+jnt4 = rigidBodyJoint([robotName '_jnt4'],'revolute');
+jnt4.JointAxis = [1 0 0];
+jnt4.PositionLimits = jointLimits(4,:);
+setFixedTransform(jnt4, trvec2tform([L(3) 0 0]));
+body4.Joint = jnt4;
+addVisual(body4, 'sphere', 0.07, trvec2tform([0 0 0]));
+addVisual(body4, 'cylinder', [0.06, L(4)], trvec2tform([L(4)/2 0 0]) *
+axang2tform([0 1 0 pi/2]));
+addBody(robot, body4, [robotName '_link3']);
+% Link 5
+body5 = rigidBody([robotName '_link5']);
+jnt5 = rigidBodyJoint([robotName '_jnt5'],'revolute');
+jnt5.JointAxis = [0 1 0];
+jnt5.PositionLimits = jointLimits(5,:);
+setFixedTransform(jnt5, trvec2tform([L(4) 0 0]));
+body5.Joint = jnt5;
+addVisual(body5, 'sphere', 0.06, trvec2tform([0 0 0]));
+addVisual(body5, 'cylinder', [0.05, L(5)], trvec2tform([L(5)/2 0 0]) *
+axang2tform([0 1 0 pi/2]));
+addBody(robot, body5, [robotName '_link4']);
+% Link 6 (end-effector)
+body6 = rigidBody([robotName '_end_effector']);
+jnt6 = rigidBodyJoint([robotName '_jnt6'],'revolute');
+jnt6.JointAxis = [1 0 0];
+jnt6.PositionLimits = jointLimits(6,:);
+setFixedTransform(jnt6, trvec2tform([L(5) 0 0]));
+body6.Joint = jnt6;
+addVisual(body6, 'sphere', 0.05, trvec2tform([0 0 0]));
+addVisual(body6, 'cylinder', [0.025, L(6)], trvec2tform([L(6)/2 0 0])
+* axang2tform([0 1 0 pi/2]));
+addBody(robot, body6, [robotName '_link5']);
+end
+%% Returns the home joint configuration with joint 2 at -90° and all other
+joints at 0°
+function customHome = robotHomeConfiguration()
+customHome = [
+0;
+deg2rad(-90);
+0;
+0;
+0;
+0
+];
+end
+%% Prompts user to enter text string and select one of nine predefined
+wall positions for painting
+22
+function [userInput, positionInput] = getUserInput()
+userInput = input('Enter letter(s) (A-Z): ', 's');
+userInput = upper(strrep(userInput, ' ',
+''));
+fprintf('\n1. Top Left 2. Left 3. Bottom Left\n');
+fprintf('4. Top Centre 5. Centre 6. Bottom Centre\n');
+fprintf('7. Top Right 8. Right 9. Bottom Right\n\n');
+positionInput = input('Enter position: ', 's');
+if isempty(userInput)
+error('No letter(s) entered.');
+end
+if isempty(positionInput)
+positionInput = '5';
+end
+end
+%% Converts position index (1-9) into 3D coordinates (X, Z) and
+descriptive name for text placement
+function [userCenterX, centerZ, name] = decodePosition(positionInput, P)
+switch positionInput
+case '1'
+userCenterX = 0.6; centerZ = P.wall.height - 0.25; name='Top
+Left';
+case '2'
+case '3'
+case '4'
+name='Top Centre';
+case '5'
+name='Centre';
+case '6'
+userCenterX = 0.6; centerZ = P.wall.height / 2; name='Left';
+userCenterX = 0.6; centerZ = 0.35; name='Bottom Left';
+userCenterX = P.wall.width/2; centerZ = P.wall.height - 0.25;
+userCenterX = P.wall.width/2; centerZ = P.wall.height / 2;
+userCenterX = P.wall.width/2; centerZ = 0.35; name='Bottom
+Centre';
+case '7'
+0.25; name='Top Right';
+case '8'
+userCenterX = P.wall.width - 0.6; centerZ = P.wall.height -
+userCenterX = P.wall.width - 0.6; centerZ = P.wall.height / 2;
+name='Right';
+case '9'
+userCenterX = P.wall.width - 0.6; centerZ = 0.35; name='Bottom
+Right';
+otherwise
+userCenterX = P.wall.width/2; centerZ = P.wall.height/2;
+name='Centre';
+fprintf('Invalid position. Using Centre.\n');
+end
+end
+%% Creates generalized IK solver with position (±1mm), orientation (±5°),
+and joint limit constraints
+function [gik, positionTarget, orientationTarget, jointBounds, T_orient] =
+buildConstraints(robot, P)
+23
+gik = generalizedInverseKinematics('RigidBodyTree', robot,
+'ConstraintInputs', {'position','orientation','joint'});
+gik.SolverParameters.AllowRandomRestart = false;
+gik.SolverParameters.MaxIterations = P.ik.maxIter;
+eeBodyName = robot.BodyNames{end};
+%position constraint
+positionTarget = constraintPositionTarget(eeBodyName);
+positionTarget.PositionTolerance = P.ik.posTol;
+%orientation constraint
+orientationTarget = constraintOrientationTarget(eeBodyName);
+orientationTarget.OrientationTolerance = P.ik.oriTol;
+T_orient = axang2tform([0 0 1 0]) * axang2tform([0 1 0 pi/2]);
+orientationTarget.TargetOrientation = tform2quat(T_orient);
+%joint bounds
+jointBounds = constraintJointBounds(robot);
+jointBounds.Bounds = P.robot.jointLimits;
+end
+%% Iteratively computes joint configurations for all waypoints using
+constraint-based IK with fallback for failed solutions
+function [configs, stats] = solveConstrainedIK(gik, positionTarget,
+orientationTarget, jointBounds, allWaypoints, robot)
+nWaypoints = size(allWaypoints,1);
+configs = zeros(numel(robot.homeConfiguration), nWaypoints);
+q = robot.homeConfiguration;
+success = 0; fail = 0;
+for i = 1:nWaypoints
+positionTarget.TargetPosition = allWaypoints(i,:);
+[qSol, info] = gik(q, positionTarget, orientationTarget,
+jointBounds);
+if info.ExitFlag > 0
+success = success + 1;
+q = qSol;
+else
+fail = fail + 1;
+qSol = q;
+end
+configs(:,i) = qSol;
+end
+stats.total = nWaypoints;
+stats.success = success;
+stats.fail = fail;
+end
+%% Checks if robot configuration collides with any environment obstacles
+using exhaustive collision detection
+function tf = inCollision(robot, q, obstacles)
+tf = false;
+for i = 1:numel(obstacles)
+24
+isColl = checkCollision(robot, q, obstacles(i), ...
+'Exhaustive','on', 'SkippedSelfCollisions','parent');
+if any(isColl)
+tf = true;
+return;
+end
+end
+end
+%% Generates collision-free trajectory from final painting position back
+to home configuration via retreat and interpolation
+function returnConfigs = planSafeReturn(robot, qFinal, qHome, obstacles,
+T_orient, P)
+fprintf('Planning collision-safe return...\n');
+%basic IK solver
+ik = inverseKinematics('RigidBodyTree', robot);
+ikWeights = [1 1 1 0.5 0.5 0.5];
+eeBodyName = robot.BodyNames{end};
+%get final EE position
+T_final = getTransform(robot, qFinal, eeBodyName);
+p_final = tform2trvec(T_final);
+%retreat away from wall (negative y)
+nRetreat = P.return.nRetreat;
+dy = P.return.retreatDist / nRetreat;
+retreatConfigs = zeros(numel(qFinal), nRetreat);
+qPrev = qFinal;
+for k = 1:nRetreat
+p = p_final;
+p(2) = p_final(2) - k*dy;
+T_goal = trvec2tform(p) * T_orient;
+[q, info] = ik(eeBodyName, T_goal, ikWeights, qPrev); %
+if isfield(info,'ExitFlag') && info.ExitFlag < 1
+error('IK failed during retreat at step %d', k);
+end
+if inCollision(robot, q, obstacles)
+error('Collision during retreat at step %d', k);
+end
+retreatConfigs(:,k) = q;
+qPrev = q;
+end
+qSafe = retreatConfigs(:,end);
+nHome = P.return.nHomeSteps;
+homeConfigs = zeros(numel(qFinal), nHome);
+for k = 1:nHome
+a = k/nHome;
+q = (1-a)*qSafe + a*qHome;
+25
+if inCollision(robot, q, obstacles)
+error('Collision while returning to home at step %d', k);
+end
+homeConfigs(:,k) = q;
+end
+returnConfigs = [retreatConfigs, homeConfigs];
+fprintf('Return path planned: %d steps total\n',
+size(returnConfigs,2));
+end
+%% Generates 3D waypoint trajectory for specified letter using parametric
+strokes with lift-off transitions between segments
+function waypoints = letterPath(letter, centerX, centerZ, letterSize,
+paintY, liftDistance)
+width = letterSize * 0.6;
+nPts = 15;
+waypoints = [];
+switch upper(letter)
+case 'A'
+leftLeg(:,2)]];
+centerZ + letterSize/2]];
+leftLeg = [linspace(centerX - width/2, centerX,
+nPts)',linspace(centerZ - letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [leftLeg(:,1), repmat(paintY,nPts,1),
+waypoints = [waypoints; [centerX, paintY - liftDistance,
+waypoints = [waypoints; [centerX, paintY, centerZ +
+letterSize/2]];
+rightLeg = [linspace(centerX, centerX + width/2,
+nPts)',linspace(centerZ + letterSize/2, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [rightLeg(:,1), repmat(paintY,nPts,1),
+rightLeg(:,2)]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ - letterSize/2]];
+waypoints = [waypoints; [centerX - width/4, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX - width/4, paintY, centerZ]];
+crossbar = [linspace(centerX - width/4, centerX + width/4,
+nPts)', repmat(centerZ,nPts,1)];
+waypoints = [waypoints; [crossbar(:,1), repmat(paintY,nPts,1),
+crossbar(:,2)]];
+case 'B'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+theta = linspace(pi, 0, nPts);
+r = width/4;
+26
+topBump = [centerX - width/2 + r + r*cos(theta)', centerZ +
+letterSize/4 + r*sin(theta)'];
+waypoints = [waypoints; [topBump(:,1), repmat(paintY,nPts,1),
+topBump(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ]];
+botBump = [centerX - width/2 + r + r*cos(theta)', centerZ -
+letterSize/4 + r*sin(theta)'];
+waypoints = [waypoints; [botBump(:,1), repmat(paintY,nPts,1),
+botBump(:,2)]];
+case 'C'
+theta = linspace(pi/4, -pi/4, nPts*2) + pi;
+r = letterSize/2;
+arc = [centerX + r*cos(theta)', centerZ + r*sin(theta)'];
+waypoints = [waypoints; [arc(:,1), repmat(paintY,nPts*2,1),
+arc(:,2)]];
+case 'D'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+theta = linspace(pi/2, -pi/2, nPts*2);
+r = letterSize/2;
+arc = [centerX - width/2 + r*cos(theta)', centerZ +
+r*sin(theta)'];
+waypoints = [waypoints; [arc(:,1), repmat(paintY,nPts*2,1),
+arc(:,2)]];
+case 'E'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+topLine = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ + letterSize/2,nPts,1)];
+waypoints = [waypoints; [topLine(:,1), repmat(paintY,nPts,1),
+topLine(:,2)]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ]];
+midLine = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ,nPts,1)];
+27
+waypoints = [waypoints; [midLine(:,1), repmat(paintY,nPts,1),
+midLine(:,2)]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ - letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ -
+letterSize/2]];
+botLine = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ - letterSize/2,nPts,1)];
+waypoints = [waypoints; [botLine(:,1), repmat(paintY,nPts,1),
+botLine(:,2)]];
+case 'F'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+topLine = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ + letterSize/2,nPts,1)];
+waypoints = [waypoints; [topLine(:,1), repmat(paintY,nPts,1),
+topLine(:,2)]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ]];
+midLine = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ,nPts,1)];
+waypoints = [waypoints; [midLine(:,1), repmat(paintY,nPts,1),
+midLine(:,2)]];
+case 'G'
+theta = linspace(pi/4, -pi/2, nPts*2) + pi;
+r = letterSize/2;
+arc = [centerX + r*cos(theta)', centerZ + r*sin(theta)'];
+waypoints = [waypoints; [arc(:,1), repmat(paintY,nPts*2,1),
+arc(:,2)]];
+horiz = [linspace(centerX, centerX + width/2, nPts)',
+repmat(centerZ,nPts,1)];
+waypoints = [waypoints; [horiz(:,1), repmat(paintY,nPts,1),
+horiz(:,2)]];
+case 'H'
+leftVert = [repmat(centerX - width/2, nPts, 1),
+linspace(centerZ - letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [leftVert(:,1), repmat(paintY,nPts,1),
+leftVert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ]];
+28
+crossbar = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ,nPts,1)];
+waypoints = [waypoints; [crossbar(:,1), repmat(paintY,nPts,1),
+crossbar(:,2)]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX + width/2, paintY, centerZ -
+letterSize/2]];
+rightVert = [repmat(centerX + width/2, nPts, 1),
+linspace(centerZ - letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [rightVert(:,1),
+repmat(paintY,nPts,1), rightVert(:,2)]];
+case 'I'
+vert = [repmat(centerX, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+case 'J'
+vert = [repmat(centerX + width/4, nPts, 1), linspace(centerZ +
+letterSize/2, centerZ - letterSize/4, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+theta = linspace(0, -pi, nPts);
+r = width/4;
+curve = [centerX + r*cos(theta)', centerZ - letterSize/4 +
+r*sin(theta)'];
+waypoints = [waypoints; [curve(:,1), repmat(paintY,nPts,1),
+curve(:,2)]];
+case 'K'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX + width/2, paintY, centerZ +
+letterSize/2]];
+diag1 = [linspace(centerX + width/2, centerX - width/2,
+nPts)', linspace(centerZ + letterSize/2, centerZ, nPts)'];
+waypoints = [waypoints; [diag1(:,1), repmat(paintY,nPts,1),
+diag1(:,2)]];
+diag2 = [linspace(centerX - width/2, centerX + width/2,
+nPts)', linspace(centerZ, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [diag2(:,1), repmat(paintY,nPts,1),
+diag2(:,2)]];
+case 'L'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ +
+letterSize/2, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+29
+horiz = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ - letterSize/2,nPts,1)];
+waypoints = [waypoints; [horiz(:,1), repmat(paintY,nPts,1),
+horiz(:,2)]];
+case 'M'
+left = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [left(:,1), repmat(paintY,nPts,1),
+left(:,2)]];
+mid1 = [linspace(centerX - width/2, centerX, nPts)',
+linspace(centerZ + letterSize/2, centerZ, nPts)'];
+waypoints = [waypoints; [mid1(:,1), repmat(paintY,nPts,1),
+mid1(:,2)]];
+mid2 = [linspace(centerX, centerX + width/2, nPts)',
+linspace(centerZ, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [mid2(:,1), repmat(paintY,nPts,1),
+mid2(:,2)]];
+right = [repmat(centerX + width/2, nPts, 1), linspace(centerZ
++ letterSize/2, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [right(:,1), repmat(paintY,nPts,1),
+right(:,2)]];
+case 'N'
+left = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [left(:,1), repmat(paintY,nPts,1),
+left(:,2)]];
+diag = [linspace(centerX - width/2, centerX + width/2, nPts)',
+linspace(centerZ + letterSize/2, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [diag(:,1), repmat(paintY,nPts,1),
+diag(:,2)]];
+right = [repmat(centerX + width/2, nPts, 1), linspace(centerZ
+- letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [right(:,1), repmat(paintY,nPts,1),
+right(:,2)]];
+case 'O'
+theta = linspace(0, 2*pi, nPts*2);
+r = letterSize/2;
+circle = [centerX + r*0.9*cos(theta)', centerZ +
+r*sin(theta)'];
+waypoints = [waypoints; [circle(:,1), repmat(paintY,nPts*2,1),
+circle(:,2)]];
+case 'P'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+theta = linspace(pi, 0, nPts) - pi/2;
+r = letterSize/4;
+bump = [centerX - width/2 + r + r*cos(theta)', centerZ +
+letterSize/4 + r*sin(theta)'];
+30
+waypoints = [waypoints; [bump(:,1), repmat(paintY,nPts,1),
+bump(:,2)]];
+case 'Q'
+theta = linspace(0, 2*pi, nPts*2);
+r = letterSize/2;
+circle = [centerX + r*0.9*cos(theta)', centerZ +
+r*sin(theta)'];
+waypoints = [waypoints; [circle(:,1), repmat(paintY,nPts*2,1),
+circle(:,2)]];
+waypoints = [waypoints; [centerX, paintY - liftDistance,
+centerZ]];
+waypoints = [waypoints; [centerX, paintY, centerZ]];
+tail = [linspace(centerX, centerX + width/2, nPts/2)',
+linspace(centerZ, centerZ - letterSize/2, nPts/2)'];
+waypoints = [waypoints; [tail(:,1), repmat(paintY,nPts/2,1),
+tail(:,2)]];
+case 'R'
+vert = [repmat(centerX - width/2, nPts, 1), linspace(centerZ -
+letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+theta = linspace(pi, 0, nPts) - pi/2;
+r = letterSize/4;
+bump = [centerX - width/2 + r + r*cos(theta)', centerZ +
+letterSize/4 + r*sin(theta)'];
+waypoints = [waypoints; [bump(:,1), repmat(paintY,nPts,1),
+bump(:,2)]];
+leg = [linspace(centerX - width/2, centerX + width/2, nPts)',
+linspace(centerZ, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [leg(:,1), repmat(paintY,nPts,1),
+leg(:,2)]];
+case 'S'
+t = linspace(0, 2*pi, nPts*2);
+scurve = [centerX + (width/2)*sin(t)', centerZ +
+(letterSize/2)*sin(2*t)'];
+waypoints = [waypoints; [scurve(:,1), repmat(paintY,nPts*2,1),
+scurve(:,2)]];
+case 'T'
+topLine = [linspace(centerX - width/2, centerX + width/2,
+nPts)', repmat(centerZ + letterSize/2,nPts,1)];
+waypoints = [waypoints; [topLine(:,1), repmat(paintY,nPts,1),
+topLine(:,2)]];
+centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX, paintY - liftDistance,
+waypoints = [waypoints; [centerX, paintY, centerZ +
+letterSize/2]];
+vert = [repmat(centerX, nPts, 1), linspace(centerZ +
+letterSize/2, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts,1),
+vert(:,2)]];
+31
+case 'U'
+leftVert = [repmat(centerX - width/2, nPts/2, 1),
+linspace(centerZ + letterSize/2, centerZ, nPts/2)'];
+waypoints = [waypoints; [leftVert(:,1),
+repmat(paintY,nPts/2,1), leftVert(:,2)]];
+theta = linspace(pi, 0, nPts);
+r = width/2;
+curve = [centerX + r*cos(theta)', centerZ - letterSize/2 + r +
+r*sin(theta)'];
+waypoints = [waypoints; [curve(:,1), repmat(paintY,nPts,1),
+curve(:,2)]];
+rightVert = [repmat(centerX + width/2, nPts/2, 1),
+linspace(centerZ, centerZ + letterSize/2, nPts/2)'];
+waypoints = [waypoints; [rightVert(:,1),
+repmat(paintY,nPts/2,1), rightVert(:,2)]];
+case 'V'
+left = [linspace(centerX - width/2, centerX, nPts)',
+linspace(centerZ + letterSize/2, centerZ - letterSize/2, nPts)'];
+right = [linspace(centerX, centerX + width/2, nPts)',
+linspace(centerZ - letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [left(:,1), repmat(paintY,nPts,1),
+left(:,2)]];
+waypoints = [waypoints; [right(:,1), repmat(paintY,nPts,1),
+right(:,2)]];
+case 'W'
+left = [repmat(centerX - width/2, nPts, 1), linspace(centerZ +
+letterSize/2, centerZ - letterSize/2, nPts)'];
+mid1 = [linspace(centerX - width/2, centerX, nPts)',
+linspace(centerZ - letterSize/2, centerZ, nPts)'];
+mid2 = [linspace(centerX, centerX + width/2, nPts)',
+linspace(centerZ, centerZ - letterSize/2, nPts)'];
+right = [repmat(centerX + width/2, nPts, 1), linspace(centerZ
+- letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [left(:,1), repmat(paintY,nPts,1),
+left(:,2)]];
+waypoints = [waypoints; [mid1(:,1), repmat(paintY,nPts,1),
+mid1(:,2)]];
+waypoints = [waypoints; [mid2(:,1), repmat(paintY,nPts,1),
+mid2(:,2)]];
+waypoints = [waypoints; [right(:,1), repmat(paintY,nPts,1),
+right(:,2)]];
+case 'X'
+diag1 = [linspace(centerX - width/2, centerX + width/2,
+nPts)', linspace(centerZ - letterSize/2, centerZ + letterSize/2, nPts)'];
+waypoints = [waypoints; [diag1(:,1), repmat(paintY,nPts,1),
+diag1(:,2)]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX - width/2, paintY, centerZ +
+letterSize/2]];
+diag2 = [linspace(centerX - width/2, centerX + width/2,
+nPts)', linspace(centerZ + letterSize/2, centerZ - letterSize/2, nPts)'];
+waypoints = [waypoints; [diag2(:,1), repmat(paintY,nPts,1),
+diag2(:,2)]];
+32
+case 'Y'
+left = [linspace(centerX - width/2, centerX, nPts/2)',
+linspace(centerZ + letterSize/2, centerZ, nPts/2)'];
+waypoints = [waypoints; [left(:,1), repmat(paintY,nPts/2,1),
+left(:,2)]];
+waypoints = [waypoints; [centerX, paintY - liftDistance,
+centerZ]];
+waypoints = [waypoints; [centerX + width/2, paintY -
+liftDistance, centerZ + letterSize/2]];
+waypoints = [waypoints; [centerX + width/2, paintY, centerZ +
+letterSize/2]];
+right = [linspace(centerX + width/2, centerX, nPts/2)',
+linspace(centerZ + letterSize/2, centerZ, nPts/2)'];
+waypoints = [waypoints; [right(:,1), repmat(paintY,nPts/2,1),
+right(:,2)]];
+vert = [repmat(centerX, nPts/2, 1), linspace(centerZ, centerZ
+- letterSize/2, nPts/2)'];
+waypoints = [waypoints; [vert(:,1), repmat(paintY,nPts/2,1),
+vert(:,2)]];
+case 'Z'
+top = [linspace(centerX - width/2, centerX + width/2, nPts)',
+repmat(centerZ + letterSize/2,nPts,1)];
+diag = [linspace(centerX + width/2, centerX - width/2, nPts)',
+linspace(centerZ + letterSize/2, centerZ - letterSize/2, nPts)'];
+bot = [linspace(centerX - width/2, centerX + width/2, nPts)',
+repmat(centerZ - letterSize/2,nPts,1)];
+waypoints = [waypoints; [top(:,1), repmat(paintY,nPts,1),
+top(:,2)]];
+waypoints = [waypoints; [diag(:,1), repmat(paintY,nPts,1),
+diag(:,2)]];
+waypoints = [waypoints; [bot(:,1), repmat(paintY,nPts,1),
+bot(:,2)]];
+otherwise
+error('Letter "%s" not supported', letter);
+end
+end
+%% Divides input string between two robots based on horizontal position
+relative to X=1.5m boundary
+function [letters1, letters2, letterPositions] =
+splitLettersByPosition(userInput, userCenterX, centerZ, P)
+%splitting letters based on X position between the robots
+letterSize = P.letters.size;
+letterSpacing = P.letters.spacing;
+totalWidth = length(userInput) * letterSpacing;
+if totalWidth > (P.wall.width - P.letters.minMargin)
+letterSize = 0.15;
+letterSpacing = 0.20;
+totalWidth = length(userInput) * letterSpacing;
+end
+startX = userCenterX - (totalWidth/2) + (letterSpacing/2);
+letterPositions = startX + (0:length(userInput)-1) * letterSpacing;
+letters1 = [];
+33
+letters2 = [];
+for i = 1:length(userInput)
+if letterPositions(i) < P.dualRobot.splitX
+letters1 = [letters1, i];
+else
+letters2 = [letters2, i];
+end
+end
+fprintf('Total letters: %d\n', length(userInput));
+fprintf('Robot 1: %d letters -
+"', length(letters1));
+for i = 1:length(letters1)
+fprintf('%c', userInput(letters1(i)));
+end
+fprintf('"\n');
+fprintf('Robot 2: %d letters -
+for i = 1:length(letters2)
+fprintf('%c', userInput(letters2(i)));
+"', length(letters2));
+end
+end
+%% Generates waypoint array and segment indices for letters assigned to a
+specific robot
+function [allWaypoints, letterSegments, paintY] =
+planLettersForRobot(userInput, letterIndices, letterPositions, centerZ, P)
+paintY = P.wall.y - P.paint.offset;
+letterSize = P.letters.size;
+totalWidth = length(userInput) * P.letters.spacing;
+if totalWidth > (P.wall.width - P.letters.minMargin)
+letterSize = 0.15;
+end
+wpsCell = cell(1, length(letterIndices));
+letterSegments = zeros(length(letterIndices), 2);
+cursor = 1;
+for i = 1:length(letterIndices)
+idx = letterIndices(i);
+ch = userInput(idx);
+cx = letterPositions(idx);
+w = letterPath(ch, cx, centerZ, letterSize, paintY, P.paint.lift);
+wpsCell{i} = w;
+letterSegments(i,:) = [cursor, cursor + size(w,1) - 1];
+cursor = cursor + size(w,1);
+end
+allWaypoints = vertcat(wpsCell{:});
+end
+%% Detects collision between two robots by checking if end-effector
+separation distance falls below minimum threshold
+function colliding = checkRobotToRobotCollision(robot1, q1, robot2, q2,
+minSep)
+%checking if robots are very close
+colliding = false;
+34
+%getting end-effector positions
+T1 = getTransform(robot1, q1, robot1.BodyNames{end});
+T2 = getTransform(robot2, q2, robot2.BodyNames{end});
+p1 = tform2trvec(T1);
+p2 = tform2trvec(T2);
+dist = norm(p1 - p2);
+if dist < minSep
+colliding = true;
+end
+end
+%% Performs three-way collision checking: Robot 1 vs environment, Robot 2
+vs environment, and robot-to-robot proximity
+function col = RobotCollision(robot1, configs1, robot2, configs2,
+obstacles, P)
+%checking collisions for dual robot system
+n1 = size(configs1, 2);
+n2 = size(configs2, 2);
+%when a robot has no assiged task
+if n1 == 0 && n2 == 0
+col.r1_env = [];
+col.r2_env = [];
+col.r2r = [];
+col.totalCollisions = 0;
+return;
+end
+maxSteps = max(n1, n2);
+%collision arrays
+r1_envColl = false(n1, 1);
+r2_envColl = false(n2, 1);
+r2r_Coll = false(maxSteps, 1);
+%robot 1 vs environment - only when robot 1 has to work
+if n1 > 0
+for i = 1:n1
+r1_envColl(i) = inCollision(robot1, configs1(:,i), obstacles);
+end
+end
+%robot 2 vs environment - only when robot 2 has to work
+if n2 > 0
+for i = 1:n2
+r2_envColl(i) = inCollision(robot2, configs2(:,i), obstacles);
+end
+end
+%robot-to-robot collisions - when both robots have to work
+if n1 > 0 && n2 > 0
+for t = 1:maxSteps
+i1 = min(t, n1);
+i2 = min(t, n2);
+35
+r2r_Coll(t) = checkRobotToRobotCollision(robot1,
+configs1(:,i1), robot2, configs2(:,i2), P.dualRobot.minSeparation);
+end
+end
+col.r1_env = r1_envColl;
+col.r2_env = r2_envColl;
+col.r2r = r2r_Coll;
+totalCollisions = sum(r1_envColl) + sum(r2_envColl) + sum(r2r_Coll);
+col.totalCollisions = totalCollisions;
+end
+%% Animates synchronized dual-robot painting operation with real-time
+trajectory visualization and painted stroke rendering
+function RobotPainting(fig, robot1, configs1, waypoints1, segments1,
+letters1, robot2, configs2, waypoints2, segments2, letters2, wall, ledge,
+paintY, userInput, P)
+% both robot painting simultaneously
+figure(fig);
+colors = lines(length(userInput));
+n1 = size(configs1, 2);
+n2 = size(configs2, 2);
+maxSteps = max(n1, n2);
+for t = 1:P.anim.step:maxSteps
+clf; hold on;
+show(wall); show(ledge);
+% robot 1 - if still painting
+if t <= n1
+show(robot1, configs1(:,t), 'Visuals','on',
+'Collisions','off');
+T1 = getTransform(robot1, configs1(:,t),
+robot1.BodyNames{end});
+p1 = tform2trvec(T1);
+plot3(p1(1), p1(2), p1(3), 'go', 'MarkerSize',12,
+'MarkerFaceColor','g');
+% Draw Robot 1 letters
+for j = 1:length(letters1)
+letterIdx = letters1(j);
+s = segments1(j,1);
+e = segments1(j,2);
+endIdx = min(t, e);
+for k = s+1:endIdx
+if waypoints1(k-1,2) == paintY && waypoints1(k,2) ==
+paintY
+plot3([waypoints1(k-1,1), waypoints1(k,1)],
+[paintY, paintY], [waypoints1(k-1,3), waypoints1(k,3)], '
+'
+-
+,
+'LineWidth',4, 'Color',colors(letterIdx,:));
+end
+end
+else
+end
+customHome = robotHomeConfiguration();
+show(robot1, customHome, 'Visuals','on', 'Collisions','off');
+for j = 1:length(letters1)
+36
+paintY
+letterIdx = letters1(j);
+s = segments1(j,1);
+e = segments1(j,2);
+for k = s+1:e
+if waypoints1(k-1,2) == paintY && waypoints1(k,2) ==
+plot3([waypoints1(k-1,1), waypoints1(k,1)], ...
+[paintY, paintY], ... % ← CHANGE THIS LINE
+[waypoints1(k-1,3), waypoints1(k,3)], ...
+'
+'
+-
+, 'LineWidth',4,
+'Color',colors(letterIdx,:));
+end
+end
+end
+end
+% Show Robot 2 (if still painting)
+if t <= n2
+show(robot2, configs2(:,t), 'Visuals','on',
+'Collisions','off');
+T2 = getTransform(robot2, configs2(:,t),
+robot2.BodyNames{end});
+p2 = tform2trvec(T2);
+plot3(p2(1), p2(2), p2(3), 'mo', 'MarkerSize',12,
+'MarkerFaceColor','m');
+for j = 1:length(letters2)
+letterIdx = letters2(j);
+s = segments2(j,1);
+e = segments2(j,2);
+endIdx = min(t, e);
+for k = s+1:endIdx
+if waypoints2(k-1,2) == paintY && waypoints2(k,2) ==
+paintY
+plot3([waypoints2(k-1,1), waypoints2(k,1)],
+[paintY, paintY], [waypoints2(k-1,3), waypoints2(k,3)], '
+'
+-
+,
+'LineWidth',4, 'Color',colors(letterIdx,:));
+end
+end
+end
+else
+customHome = robotHomeConfiguration();
+show(robot2, customHome, 'Visuals','on', 'Collisions','off');
+for j = 1:length(letters2)
+letterIdx = letters2(j);
+s = segments2(j,1);
+e = segments2(j,2);
+for k = s+1:e
+if waypoints2(k-1,2) == paintY && waypoints2(k,2) ==
+paintY
+plot3([waypoints2(k-1,1), waypoints2(k,1)],
+[paintY, paintY], [waypoints2(k-1,3), waypoints2(k,3)], '
+'
+-
+,
+'LineWidth',4, 'Color',colors(letterIdx,:));
+end
+end
+end
+end
+formatAxes(P);
+37
+drawnow;
+pause(P.anim.pause);
+end
+end
